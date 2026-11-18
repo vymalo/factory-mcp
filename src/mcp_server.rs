@@ -779,7 +779,8 @@ async fn approve_submit_endpoint(
                 requester_provider_id: ctx.requester_provider_id.clone(),
                 requester_external_id: ctx.requester_external_id.clone(),
             };
-            let ttl_secs = (ctx.expires_at - Utc::now().timestamp()).max(1) as u64;
+            let ttl_secs =
+                ((ctx.expires_at - Utc::now().timestamp()).max(1) as u64).saturating_add(60);
             if let Err(e) = state
                 .exec_bindings
                 .set(

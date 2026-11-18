@@ -309,9 +309,14 @@ where
 fn normalize_refusal(refusal: ResourceRefusal) -> ResourceRefusal {
     if refusal.status == 500
         && let Some(desc) = refusal.error_description.as_deref()
-        && (desc.contains("missing a 'kid'") || desc.contains("Key not found in JWKS"))
     {
-        return ResourceRefusal::invalid_token(refusal.scheme, desc);
+        let desc_lower = desc.to_ascii_lowercase();
+        if desc_lower.contains("missing a 'kid'") || desc_lower.contains("key not found") {
+            return ResourceRefusal::invalid_token(refusal.scheme, desc);
+        }
+        if desc_lower.starts_with("http error:") || desc_lower.starts_with("discovery error:") {
+            return ResourceRefusal::temporarily_unavailable(refusal.scheme, desc);
+        }
     }
     refusal
 }
@@ -379,5 +384,43 @@ mod tests {
             ..no_authz
         };
         assert!(policy.is_authorized_approver(&by_group));
+    }
+
+    #[test]
+    fn normalize_refusal_maps_kid_to_401_jwks_errors_to_503_and_preserves_other_500() {
+        let kid = normalize_refusal(ResourceRefusal::internal_error(
+            "Token is Missing a 'kid' header",
+        ));
+        assert_eq!(kid.status, 401);
+        assert_eq!(kid.error, "invalid_token");
+
+        let key_not_found = normalize_refusal(ResourceRefusal::internal_error(
+            "Key Not Found in JWKS cache",
+        ));
+        assert_eq!(key_not_found.status, 401);
+        assert_eq!(key_not_found.error, "invalid_token");
+
+        let http_err = normalize_refusal(ResourceRefusal::internal_error(
+            "HTTP error: connection refused",
+        ));
+        assert_eq!(http_err.status, 503);
+        assert_eq!(http_err.error, "temporarily_unavailable");
+
+        let discovery_err = normalize_refusal(ResourceRefusal::internal_error(
+            "Discovery error: issuer timed out",
+        ));
+        assert_eq!(discovery_err.status, 503);
+        assert_eq!(discovery_err.error, "temporarily_unavailable");
+
+        let original = ResourceRefusal::internal_error("unexpected state bug");
+        let expected_scheme = original.scheme;
+        let other = normalize_refusal(original);
+        assert_eq!(other.status, 500);
+        assert_eq!(other.error, "server_error");
+        assert_eq!(other.scheme, expected_scheme);
+        assert_eq!(
+            other.error_description.as_deref(),
+            Some("unexpected state bug")
+        );
     }
 }

@@ -1703,3 +1703,97 @@ async fn test_19_missing_and_unknown_kid_jwt_returns_401() {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }
+
+#[tokio::test]
+async fn test_20_jwks_unavailable_returns_503() {
+    install_rustls_ring_provider();
+    let keypair = TestKeypair::generate();
+    let (_mock, ports) = MockPorts::new();
+    let jwks_server = wiremock::MockServer::start().await;
+
+    // 1. OIDC_JWKS_URL returns HTTP 503 before JWKS keys are cached -> POST /mcp must return 503 (not 500)
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/jwks"))
+        .respond_with(wiremock::ResponseTemplate::new(503).set_body_string("upstream unavailable"))
+        .mount(&jwks_server)
+        .await;
+
+    let make_app = |jwks_url: String| {
+        let oidc = OidcConfig {
+            issuer: Some(TEST_ISSUER.to_string()),
+            jwks_url: Some(jwks_url),
+            static_jwks_json: None,
+            audiences: vec![TEST_AUDIENCE.to_string()],
+            require_kid: true,
+            jwks_refresh_interval: std::time::Duration::from_secs(300),
+            leeway_secs: 60,
+        };
+        let config = AppConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            log_format: LogFormat::Pretty,
+            oidc: oidc.clone(),
+            mcp: McpSecurityConfig {
+                resource_uri: "https://mcp.factory.test/mcp".to_string(),
+                approval_base_url: "".to_string(),
+                approver_required_scopes: vec!["factory:approve".to_string()],
+                approver_accepted_roles: vec!["admin".to_string()],
+                require_same_requester_identity: true,
+                approval_ttl_secs: 300,
+                reproof_max_age_secs: 300,
+                require_step_up: true,
+                step_up_acr_values: vec!["urn:authkestra:acr:mfa".to_string()],
+            },
+            adapters: AdaptersConfig {
+                github_api_url: "https://api.github.com".to_string(),
+                github_token: None,
+                blueprint_source_url: "https://github.com/marcjazz/app-factory-blueprint.git"
+                    .to_string(),
+                blueprint_work_dir: "/tmp/factory-mcp-test".to_string(),
+                docker_bin: "docker".to_string(),
+                compose_work_dir: None,
+                deploy_webhook_url: None,
+                deploy_webhook_token: None,
+                google_play_api_url: "https://androidpublisher.googleapis.com".to_string(),
+                google_play_access_token: None,
+                google_play_service_account_json: None,
+                asc_api_url: "https://api.appstoreconnect.apple.com".to_string(),
+                asc_bearer_token: None,
+                asc_issuer_id: None,
+                asc_key_id: None,
+                asc_private_key_pem: None,
+                http_timeout_ms: 5000,
+            },
+        };
+        let (guard, readiness, default_issuer) =
+            build_guard_from_oidc(&oidc, reqwest::Client::new()).expect("build guard");
+        let state = build_app_state(&config, guard, readiness, default_issuer, &ports);
+        build_app_router(state)
+    };
+
+    let jwt = keypair.sign(&TestClaims::new("alice", Some("factory:read")));
+
+    let app_503 = make_app(format!("{}/jwks", jwks_server.uri()));
+    let req_503 = post_mcp_req(
+        Some(&jwt),
+        Some("sess-jwks-503"),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    let (status, _, body) = read_json(app_503.oneshot(req_503).await.unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "temporarily_unavailable");
+
+    // 2. Unreachable OIDC_JWKS_URL (closed listener port) -> POST /mcp must also return 503 (not 500)
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let app_unreach = make_app(format!("http://127.0.0.1:{closed_port}/jwks"));
+    let req_unreach = post_mcp_req(
+        Some(&jwt),
+        Some("sess-jwks-unreach"),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    );
+    let (status, _, body) = read_json(app_unreach.oneshot(req_unreach).await.unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "temporarily_unavailable");
+}

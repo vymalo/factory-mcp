@@ -156,10 +156,14 @@ impl GooglePlayStoreClient {
         let edit: EditResponse = resp.json().await.map_err(|e| {
             ToolPortError::Execution(format!("failed to decode Play edit response: {e}"))
         })?;
+        validate_path_segment(&edit.id, "edit_id")?;
         Ok(edit.id)
     }
 
     async fn delete_edit(&self, token: &str, package_name: &str, edit_id: &str) {
+        if validate_path_segment(edit_id, "edit_id").is_err() {
+            return;
+        }
         if let Ok(url) = build_play_url(
             &self.api_base_url,
             &[
@@ -225,6 +229,7 @@ impl PlayStoreClient for GooglePlayStoreClient {
 
         let token = self.resolve_bearer_token().await?;
         let edit_id = self.create_edit(&token, &input.package_name).await?;
+        validate_path_segment(&edit_id, "edit_id")?;
 
         let url = build_play_url(
             &self.api_base_url,
@@ -296,6 +301,7 @@ impl PlayStoreClient for GooglePlayStoreClient {
 
         let token = self.resolve_bearer_token().await?;
         let edit_id = self.create_edit(&token, &input.package_name).await?;
+        validate_path_segment(&edit_id, "edit_id")?;
 
         let mut release_obj = serde_json::json!({
             "versionCodes": [input.version_code.to_string()],
@@ -347,6 +353,7 @@ impl PlayStoreClient for GooglePlayStoreClient {
         }
 
         let commit_seg = format!("{edit_id}:commit");
+        validate_path_segment(&commit_seg, "edit_id")?;
         let commit_url = build_play_url(
             &self.api_base_url,
             &[

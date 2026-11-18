@@ -132,6 +132,24 @@ impl GitBlueprintInstantiator {
     }
 }
 
+fn same_url_origin(a: &str, b: &str) -> bool {
+    let (Ok(url_a), Ok(url_b)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    let (Some(host_a), Some(host_b)) = (url_a.host_str(), url_b.host_str()) else {
+        return false;
+    };
+    (
+        url_a.scheme(),
+        host_a.to_ascii_lowercase(),
+        url_a.port_or_known_default(),
+    ) == (
+        url_b.scheme(),
+        host_b.to_ascii_lowercase(),
+        url_b.port_or_known_default(),
+    )
+}
+
 fn redact_secret(text: &str, secret: Option<&str>) -> String {
     let Some(tok) = secret.filter(|s| !s.is_empty()) else {
         return text.to_string();
@@ -326,10 +344,7 @@ impl BlueprintInstantiator for GitBlueprintInstantiator {
         let clone_auth = self
             .github_token
             .as_deref()
-            .filter(|_| {
-                self.blueprint_source_url
-                    .starts_with(&self.github_git_base_url)
-            })
+            .filter(|_| same_url_origin(&self.blueprint_source_url, &self.github_git_base_url))
             .map(|tok| {
                 let key = format!("http.{}/.extraheader", self.github_git_base_url);
                 let val = format!(
@@ -472,5 +487,48 @@ impl BlueprintInstantiator for GitBlueprintInstantiator {
             files_written,
             pushed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_url_origin;
+
+    #[test]
+    fn same_url_origin_checks_scheme_host_and_port_strictly() {
+        assert!(same_url_origin(
+            "https://github.com/marcjazz/app-factory-blueprint.git",
+            "https://github.com"
+        ));
+        assert!(same_url_origin(
+            "https://GITHUB.COM:443/marcjazz/repo.git",
+            "https://github.com"
+        ));
+        assert!(same_url_origin(
+            "http://127.0.0.1:8080/org/repo.git",
+            "http://127.0.0.1:8080"
+        ));
+        // Prefix-attack host or port must NOT match
+        assert!(!same_url_origin(
+            "https://github.com.evil.com/org/repo.git",
+            "https://github.com"
+        ));
+        assert!(!same_url_origin(
+            "http://127.0.0.1:80809/org/repo.git",
+            "http://127.0.0.1:8080"
+        ));
+        assert!(!same_url_origin(
+            "http://github.com/org/repo.git",
+            "https://github.com"
+        ));
+        // Local paths fall back safely to false
+        assert!(!same_url_origin(
+            "/tmp/local-blueprint",
+            "https://github.com"
+        ));
+        assert!(!same_url_origin(
+            "file:///tmp/local-blueprint",
+            "https://github.com"
+        ));
     }
 }

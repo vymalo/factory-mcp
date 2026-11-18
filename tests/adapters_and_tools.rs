@@ -732,3 +732,102 @@ async fn test_blueprint_github_token_absent_from_git_config_and_redacted_in_erro
         "expected transient Authorization header on git push request"
     );
 }
+
+#[tokio::test]
+async fn test_play_rejects_malicious_server_edit_id_before_url_push() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/androidpublisher/v3/applications/com.acme.app/edits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "../../evil"})))
+        .mount(&server)
+        .await;
+
+    let play = GooglePlayStoreClient::new(
+        test_client(),
+        server.uri(),
+        Some("play-token".to_string()),
+        None,
+    );
+
+    let err_status = play
+        .get_track_status(PlayTrackStatusInput {
+            package_name: "com.acme.app".to_string(),
+            track: Some("internal".to_string()),
+        })
+        .await
+        .expect_err("traversal edit_id must be rejected");
+    assert!(matches!(err_status, ToolPortError::InvalidInput(_)));
+
+    let err_release = play
+        .release_internal(
+            ReleasePlayInternalInput {
+                package_name: "com.acme.app".to_string(),
+                track: "internal".to_string(),
+                version_code: 10,
+                release_status: "completed".to_string(),
+                rollout_fraction: None,
+                release_name: None,
+                aab_artifact_ref: None,
+            },
+            "oidc:alice",
+        )
+        .await
+        .expect_err("traversal edit_id on release must be rejected");
+    assert!(matches!(err_release, ToolPortError::InvalidInput(_)));
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "only the 2 create_edit POSTs should occur; no follow-up GET/PUT/DELETE/commit"
+    );
+    assert!(reqs.iter().all(|r| r.method == "POST"));
+}
+
+#[tokio::test]
+async fn test_blueprint_does_not_send_github_token_to_different_origin_on_clone() {
+    let work_dir = TempDir::new().unwrap();
+    let secret_token = "ghp_cross_origin_secret_987654";
+
+    let untrusted_git = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/marcjazz/app-factory-blueprint.git/info/refs"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&untrusted_git)
+        .await;
+
+    // Configure github_git_base_url with a different port (same IP prefix or different origin)
+    let base_url = format!("http://127.0.0.1:{}", untrusted_git.address().port() + 1);
+    let source_url = format!("{}/marcjazz/app-factory-blueprint.git", untrusted_git.uri());
+
+    let instantiator = GitBlueprintInstantiator::new(
+        test_client(),
+        source_url,
+        work_dir.path().to_string_lossy().into_owned(),
+        "https://api.github.com".to_string(),
+        Some(secret_token.to_string()),
+    )
+    .with_git_base_url(base_url);
+
+    let _ = instantiator
+        .instantiate(BlueprintInstantiateInput {
+            target_repo: "marcjazz/demo-app".to_string(),
+            app_name: "demo-app".to_string(),
+            android_package_name: "com.marcjazz.demoapp".to_string(),
+            ios_bundle_id: "com.marcjazz.demoapp".to_string(),
+            template_ref: None,
+            create_repo: Some(false),
+            visibility: None,
+            target_dir: Some("cross-origin-check".to_string()),
+        })
+        .await
+        .expect_err("401 mock git server should fail clone");
+
+    let reqs = untrusted_git.received_requests().await.unwrap();
+    assert!(!reqs.is_empty());
+    assert!(
+        reqs.iter()
+            .all(|r| !r.headers.contains_key("authorization")),
+        "GITHUB_TOKEN must NOT be sent when blueprint_source_url origin differs from github_git_base_url"
+    );
+}
