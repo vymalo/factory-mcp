@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use crate::ports::{
     ContainerHealthClient, ContainerRolloutTrigger, DeployRolloutInput, DeployRolloutOutput,
-    ReadyzCheckInput, ToolPortError, validate_http_url, validate_safe_ident,
+    ReadyzCheckInput, ToolPortError, validate_compose_file, validate_http_url,
+    validate_path_segment, validate_safe_ident,
 };
 
 #[derive(Clone)]
@@ -89,18 +90,14 @@ impl ContainerRolloutTrigger for CompositeContainerRolloutTrigger {
         input: DeployRolloutInput,
         approver: &str,
     ) -> Result<DeployRolloutOutput, ToolPortError> {
-        validate_safe_ident(&input.service, "service")?;
+        validate_path_segment(&input.service, "service")?;
         validate_safe_ident(&input.image_tag, "image_tag")?;
-        validate_safe_ident(&input.environment, "environment")?;
+        validate_path_segment(&input.environment, "environment")?;
         if let Some(ref project) = input.compose_project {
-            validate_safe_ident(project, "compose_project")?;
+            validate_path_segment(project, "compose_project")?;
         }
-        if let Some(ref compose_file) = input.compose_file
-            && (compose_file.trim().is_empty() || compose_file.contains(".."))
-        {
-            return Err(ToolPortError::InvalidInput(
-                "compose_file must not be empty or contain '..'".to_string(),
-            ));
+        if let Some(ref compose_file) = input.compose_file {
+            validate_compose_file(compose_file)?;
         }
         if let Some(ref readyz_url) = input.verify_readyz_url {
             validate_http_url(readyz_url, "verify_readyz_url")?;

@@ -377,7 +377,13 @@ pub fn validate_repo_full_name(repo: &str) -> Result<(&str, &str), ToolPortError
 pub fn validate_github_ident(ident: &str, field: &str) -> Result<(), ToolPortError> {
     if ident.is_empty()
         || ident.len() > 100
+        || ident == "."
+        || ident == ".."
         || ident.contains("..")
+        || ident.starts_with('.')
+        || ident.ends_with('.')
+        || ident.starts_with('-')
+        || ident.ends_with('-')
         || !ident
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -405,10 +411,58 @@ pub fn validate_http_url(raw: &str, field: &str) -> Result<Url, ToolPortError> {
     Ok(parsed)
 }
 
+pub fn validate_path_segment(val: &str, field: &str) -> Result<(), ToolPortError> {
+    if val.is_empty()
+        || val.len() > 128
+        || val == "."
+        || val == ".."
+        || val.contains("..")
+        || val.starts_with('-')
+        || val.contains('/')
+        || val.contains('\\')
+        || val.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == ':')
+    {
+        return Err(ToolPortError::InvalidInput(format!(
+            "invalid {field} path segment '{val}'"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_compose_file(val: &str) -> Result<(), ToolPortError> {
+    let trimmed = val.trim();
+    let path = std::path::Path::new(trimmed);
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ToolPortError::InvalidInput(
+            "compose_file must be a relative path and must not be empty, start with '-', or contain '..'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_safe_ident(val: &str, field: &str) -> Result<(), ToolPortError> {
     if val.is_empty()
         || val.len() > 128
+        || val == "."
+        || val == ".."
+        || val.contains("..")
         || val.starts_with('-')
+        || val.contains('\\')
+        || val.chars().any(|c| c.is_whitespace() || c.is_control())
         || !val.chars().all(|c| {
             c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == ':' || c == '/'
         })
@@ -452,9 +506,28 @@ mod tests {
         );
         assert!(validate_repo_full_name("onlyone").is_err());
         assert!(validate_repo_full_name("a/b/c").is_err());
+        assert!(validate_repo_full_name("./.").is_err());
+        assert!(validate_repo_full_name("../repo").is_err());
+        assert!(validate_repo_full_name("-owner/repo").is_err());
+        assert!(validate_repo_full_name("owner/.repo").is_err());
+        assert!(validate_repo_full_name("owner/repo.").is_err());
 
         assert!(validate_http_url("https://example.com/readyz", "url").is_ok());
         assert!(validate_http_url("ftp://example.com", "url").is_err());
+
+        assert!(validate_path_segment("internal", "track").is_ok());
+        assert!(validate_path_segment("app-server_1:v1.0", "service").is_ok());
+        assert!(validate_path_segment("../../../../v1/apps", "track").is_err());
+        assert!(validate_path_segment(".", "track").is_err());
+        assert!(validate_path_segment("..", "track").is_err());
+        assert!(validate_path_segment("-flag", "track").is_err());
+        assert!(validate_path_segment("a/b", "track").is_err());
+        assert!(validate_path_segment("a%2fb", "track").is_err());
+
+        assert!(validate_compose_file("deploy/compose/compose.yaml").is_ok());
+        assert!(validate_compose_file("-f").is_err());
+        assert!(validate_compose_file("/etc/passwd").is_err());
+        assert!(validate_compose_file("../compose.yaml").is_err());
 
         assert!(validate_safe_ident("app-server", "service").is_ok());
         assert!(validate_safe_ident("-flag-injection", "service").is_err());

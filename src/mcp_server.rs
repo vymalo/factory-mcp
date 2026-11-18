@@ -11,9 +11,10 @@ use authkestra::core::store::memory::MemoryStore;
 use authkestra::mcp::{
     APPROVAL_TOKEN_ARG_KEY, APPROVAL_TOKEN_HEADER, ApprovedExecutionRecord, JSONRPC_VERSION,
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpError, McpRouter, McpSecurityTier,
-    PendingApprovalChallenge, ProtectedResourceMetadata, RPC_INVALID_REQUEST, RPC_PARSE_ERROR,
-    RPC_STEP_UP_REQUIRED, RPC_UNAUTHORIZED, StepUpElicitation, canonicalize_arguments,
-    compute_challenge_digest, www_authenticate_insufficient_scope, www_authenticate_unauthorized,
+    PendingApprovalChallenge, ProtectedResourceMetadata, RPC_INVALID_REQUEST,
+    RPC_PARAMETER_MISMATCH, RPC_PARSE_ERROR, RPC_STEP_UP_REQUIRED, RPC_TOKEN_REPLAY_OR_EXPIRED,
+    RPC_UNAUTHORIZED, StepUpElicitation, canonicalize_arguments, compute_challenge_digest,
+    www_authenticate_insufficient_scope, www_authenticate_unauthorized,
 };
 use authkestra::resource::Guard;
 use axum::body::Bytes;
@@ -332,6 +333,7 @@ async fn mcp_endpoint(
     // Normalize tools/call arguments and enforce caller-to-requester identity binding on execution_token retry
     let mut call_tool_name: Option<String> = None;
     let mut original_call_args: Option<Value> = None;
+    let mut exec_token_opt: Option<String> = None;
 
     if rpc_req.method == "tools/call"
         && let Some(Value::Object(ref mut params_map)) = rpc_req.params
@@ -368,47 +370,80 @@ async fn mcp_endpoint(
             original_call_args = Some(args_val.clone());
         }
 
-        // If an execution token is present, verify caller identity matches original requester BEFORE execution
-        let exec_token_opt = params_map
+        // If an execution token is present, verify caller identity, tool, and session BEFORE execution
+        exec_token_opt = params_map
             .get("arguments")
             .and_then(|a| a.get(APPROVAL_TOKEN_ARG_KEY))
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        if let Some(ref exec_token) = exec_token_opt
-            && let Ok(Some(binding)) = state.exec_bindings.get(&exec_binding_key(exec_token)).await
-        {
-            if binding.requester_provider_id != caller_identity.provider_id
-                || binding.requester_external_id != caller_identity.external_id
-            {
-                tracing::warn!(
-                    requester = %binding.requester_external_id,
-                    caller = %caller_identity.external_id,
-                    "rejected execution_token retry from different caller identity"
-                );
-                let mut resp_headers = with_session_header(HeaderMap::new(), &session_id);
-                let www_auth = www_authenticate_unauthorized(&state.metadata_url.0);
-                if let Ok(val) = HeaderValue::from_str(&www_auth) {
-                    resp_headers.insert(header::WWW_AUTHENTICATE, val);
+        if let Some(ref exec_token) = exec_token_opt {
+            match state.exec_bindings.get(&exec_binding_key(exec_token)).await {
+                Ok(Some(binding)) => {
+                    if binding.requester_provider_id != caller_identity.provider_id
+                        || binding.requester_external_id != caller_identity.external_id
+                    {
+                        tracing::warn!(
+                            requester = %binding.requester_external_id,
+                            caller = %caller_identity.external_id,
+                            "rejected execution_token retry from different caller identity"
+                        );
+                        let mut resp_headers = with_session_header(HeaderMap::new(), &session_id);
+                        let www_auth = www_authenticate_unauthorized(&state.metadata_url.0);
+                        if let Ok(val) = HeaderValue::from_str(&www_auth) {
+                            resp_headers.insert(header::WWW_AUTHENTICATE, val);
+                        }
+                        let rpc_res = JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: rpc_req.id,
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: RPC_UNAUTHORIZED,
+                                message:
+                                    "Unauthorized: caller identity does not match approval requester"
+                                        .to_string(),
+                                data: None,
+                            }),
+                        };
+                        return (StatusCode::FORBIDDEN, resp_headers, Json(rpc_res))
+                            .into_response();
+                    }
+                    if Some(binding.tool_name.as_str()) != call_tool_name.as_deref()
+                        || binding.session_id != session_id
+                    {
+                        tracing::warn!(
+                            binding_tool = %binding.tool_name,
+                            call_tool = ?call_tool_name,
+                            binding_session = %binding.session_id,
+                            session_id = %session_id,
+                            "rejected execution_token retry for mismatched tool_name or session_id"
+                        );
+                        let resp_headers = with_session_header(HeaderMap::new(), &session_id);
+                        let rpc_res = JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: rpc_req.id,
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: RPC_PARAMETER_MISMATCH,
+                                message: "Execution token is not bound to this tool or session"
+                                    .to_string(),
+                                data: None,
+                            }),
+                        };
+                        return (StatusCode::FORBIDDEN, resp_headers, Json(rpc_res))
+                            .into_response();
+                    }
                 }
-                let rpc_res = JsonRpcResponse {
-                    jsonrpc: JSONRPC_VERSION.to_string(),
-                    id: rpc_req.id,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: RPC_UNAUTHORIZED,
-                        message: "Unauthorized: caller identity does not match approval requester"
-                            .to_string(),
-                        data: None,
-                    }),
-                };
-                return (StatusCode::FORBIDDEN, resp_headers, Json(rpc_res)).into_response();
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to look up ExecutionIdentityBinding");
+                    return json_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "Failed to verify execution identity binding",
+                    );
+                }
             }
-            // Identity matches; clean up binding entry once execution proceeds
-            let _ = state
-                .exec_bindings
-                .delete(&exec_binding_key(exec_token))
-                .await;
         }
     }
 
@@ -416,6 +451,24 @@ async fn mcp_endpoint(
         .mcp_router
         .handle_json_rpc(rpc_req, Some(caller_identity.clone()), session_id.clone())
         .await;
+
+    // Delete exec_bindings ONLY after handle_json_rpc completes AND only if McpRouter succeeded
+    // or consumed the execution_token (-32003 parameter/session mismatch or -32004 replay/expired).
+    // Never delete on -32002 insufficient scope or -32601/-32602.
+    if let Some(ref exec_token) = exec_token_opt {
+        let should_delete_binding = match rpc_res.error.as_ref() {
+            None => true,
+            Some(err) => {
+                err.code == RPC_PARAMETER_MISMATCH || err.code == RPC_TOKEN_REPLAY_OR_EXPIRED
+            }
+        };
+        if should_delete_binding {
+            let _ = state
+                .exec_bindings
+                .delete(&exec_binding_key(exec_token))
+                .await;
+        }
+    }
 
     // On -32001 (StepUpRequired), record ApprovalContextRecord binding requester identity + original args
     if let Some(ref err) = rpc_res.error

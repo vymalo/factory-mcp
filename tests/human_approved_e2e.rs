@@ -72,8 +72,12 @@ impl TestKeypair {
     }
 
     fn sign(&self, claims: &TestClaims) -> String {
+        self.sign_with_kid(claims, Some(TEST_KID))
+    }
+
+    fn sign_with_kid(&self, claims: &TestClaims, kid: Option<&str>) -> String {
         let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some(TEST_KID.to_string());
+        header.kid = kid.map(ToString::to_string);
         jsonwebtoken::encode(&header, claims, &self.encoding_key).expect("jwt encode")
     }
 }
@@ -909,8 +913,9 @@ async fn test_04_to_13_human_approved_full_security_matrix() {
         ))
         .unwrap();
     let (status, _, body) = read_json(app.clone().oneshot(wrong_sess_retry).await.unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], -32003);
+    assert_eq!(mock.counters.deploy_calls.load(Ordering::SeqCst), 0);
 
     // Step 13a: Fresh challenge + approval -> valid retry via x-authkestra-approval-token header + reordered JSON keys -> executes once!
     let init3 = post_mcp_req(
@@ -1424,4 +1429,277 @@ async fn test_16_all_remaining_scoped_tools_and_approve_error_codes() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+async fn obtain_deploy_exec_token(
+    app: &axum::Router,
+    alice_jwt: &str,
+    session_id: &str,
+    deploy_args: &Value,
+) -> String {
+    let init_req = post_mcp_req(
+        Some(alice_jwt),
+        Some(session_id),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "deploy_container_rollout",
+                "arguments": deploy_args
+            }
+        }),
+    );
+    let (status, _, init_body) = read_json(app.clone().oneshot(init_req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(init_body["error"]["code"], -32001);
+    let approval_id = init_body["error"]["data"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let approve_req = Request::builder()
+        .method("POST")
+        .uri("/mcp/approve")
+        .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", session_id)
+        .body(Body::from(json!({"approval_id": approval_id}).to_string()))
+        .unwrap();
+    let (status, _, approve_body) =
+        read_json(app.clone().oneshot(approve_req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    approve_body["execution_token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn test_17_probe_b1a_exec_token_on_scoped_tool_does_not_allow_bob_replay() {
+    let (app, keys, mock) = setup_test_app();
+    let alice_jwt = keys.sign(&TestClaims::new(
+        "alice",
+        Some("factory:read factory:deploy factory:approve"),
+    ));
+    let bob_jwt = keys.sign(&TestClaims::new("bob", Some("factory:deploy")));
+
+    let deploy_args = json!({
+        "service": "app-server",
+        "image_tag": "v1.2.3",
+        "environment": "staging"
+    });
+    let exec_token = obtain_deploy_exec_token(&app, &alice_jwt, "sess-b1a", &deploy_args).await;
+
+    // PROBE_B1a: alice passes execution_token to a different (Scoped) tool -> rejected 403 without deleting exec_bindings
+    let scoped_req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", "sess-b1a")
+        .header("x-authkestra-approval-token", &exec_token)
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "container_readyz_status",
+                    "arguments": { "base_url": "http://app-server:8080" }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, scoped_body) = read_json(app.clone().oneshot(scoped_req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(scoped_body["error"]["code"], -32003);
+
+    // bob attempts replay on deploy_container_rollout -> MUST fail 403 / -32002 with 0 deploy calls
+    let bob_replay = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {bob_jwt}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", "sess-b1a")
+        .header("x-authkestra-approval-token", &exec_token)
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "deploy_container_rollout",
+                    "arguments": deploy_args
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, bob_body) = read_json(app.clone().oneshot(bob_replay).await.unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(bob_body["error"]["code"], -32002);
+    assert_eq!(mock.counters.deploy_calls.load(Ordering::SeqCst), 0);
+
+    // alice can still redeem her own token once
+    let alice_redeem = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", "sess-b1a")
+        .header("x-authkestra-approval-token", &exec_token)
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "deploy_container_rollout",
+                    "arguments": deploy_args
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, alice_body) = read_json(app.oneshot(alice_redeem).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(alice_body["error"].is_null());
+    assert_eq!(mock.counters.deploy_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_18_probe_b1b_exec_token_with_insufficient_scope_does_not_allow_bob_replay() {
+    let (app, keys, mock) = setup_test_app();
+    let alice_full = keys.sign(&TestClaims::new(
+        "alice",
+        Some("factory:deploy factory:approve"),
+    ));
+    let alice_read_only = keys.sign(&TestClaims::new("alice", Some("factory:read")));
+    let bob_deploy = keys.sign(&TestClaims::new("bob", Some("factory:deploy")));
+
+    let deploy_args = json!({
+        "service": "app-server",
+        "image_tag": "v1.2.4",
+        "environment": "staging"
+    });
+    let exec_token = obtain_deploy_exec_token(&app, &alice_full, "sess-b1b", &deploy_args).await;
+
+    // PROBE_B1b: alice retries deploy_container_rollout using a JWT with only factory:read (-32002)
+    // McpRouter does NOT consume execution_token on -32002, so exec_bindings MUST stay intact.
+    let alice_low_scope = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {alice_read_only}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", "sess-b1b")
+        .header("x-authkestra-approval-token", &exec_token)
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "deploy_container_rollout",
+                    "arguments": deploy_args
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, low_body) =
+        read_json(app.clone().oneshot(alice_low_scope).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(low_body["error"]["code"], -32002);
+    assert_eq!(mock.counters.deploy_calls.load(Ordering::SeqCst), 0);
+
+    // bob (with factory:deploy) attempts replay -> MUST still be rejected 403 / -32002!
+    let bob_replay = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {bob_deploy}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", "sess-b1b")
+        .header("x-authkestra-approval-token", &exec_token)
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "deploy_container_rollout",
+                    "arguments": deploy_args
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, bob_body) = read_json(app.clone().oneshot(bob_replay).await.unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(bob_body["error"]["code"], -32002);
+    assert_eq!(mock.counters.deploy_calls.load(Ordering::SeqCst), 0);
+
+    // alice (with factory:deploy) can still execute once
+    let alice_redeem = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {alice_full}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-session-id", "sess-b1b")
+        .header("x-authkestra-approval-token", &exec_token)
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "deploy_container_rollout",
+                    "arguments": deploy_args
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, alice_body) = read_json(app.oneshot(alice_redeem).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(alice_body["error"].is_null());
+    assert_eq!(mock.counters.deploy_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_19_missing_and_unknown_kid_jwt_returns_401() {
+    let (app, keys, _mock) = setup_test_app();
+    let claims = TestClaims::new("alice", Some("factory:read"));
+
+    let missing_kid_jwt = keys.sign_with_kid(&claims, None);
+    let unknown_kid_jwt = keys.sign_with_kid(&claims, Some("unknown-kid-999"));
+
+    for bad_jwt in [missing_kid_jwt, unknown_kid_jwt] {
+        let req = post_mcp_req(
+            Some(&bad_jwt),
+            Some("sess-kid"),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        );
+        let (status, headers, body) = read_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let www = headers
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            www.contains("invalid_token"),
+            "expected invalid_token WWW-Authenticate, got '{www}'"
+        );
+        assert_eq!(body["error"], "invalid_token");
+
+        let approve_req = Request::builder()
+            .method("GET")
+            .uri("/mcp/approve?id=abc")
+            .header(header::AUTHORIZATION, format!("Bearer {bad_jwt}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = read_json(app.clone().oneshot(approve_req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 }

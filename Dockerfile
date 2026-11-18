@@ -17,7 +17,12 @@ RUN cargo chef cook --release --locked --recipe-path recipe.json --package facto
 COPY . .
 RUN cargo build --release --locked --package factory-mcp
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 65532 --system nonroot \
+    && useradd --uid 65532 --gid 65532 --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin nonroot
 LABEL org.opencontainers.image.source="https://github.com/marcjazz/factory-mcp" \
       org.opencontainers.image.description="Unified authkestra-mcp server with HumanApproved deploy and release gating for App Factory" \
       org.opencontainers.image.licenses="MIT"

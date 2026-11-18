@@ -8,8 +8,8 @@ use authkestra::core::auth::state::{
     IDENTITY_ATTR_AUTH_TIME, IDENTITY_ATTR_STEP_UP_SATISFIED, Identity,
 };
 use authkestra::mcp::www_authenticate_unauthorized;
-use authkestra::resource::Guard;
 use authkestra::resource::jwt::{Jwks, JwtStrategy, ValidationConfig};
+use authkestra::resource::{Guard, ResourceRefusal};
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
@@ -298,9 +298,22 @@ where
                 );
                 Err(resp)
             }
-            Err(refusal) => Err(resource_refusal_response(&refusal)),
+            Err(refusal) => {
+                let normalized = normalize_refusal(refusal);
+                Err(resource_refusal_response(&normalized))
+            }
         }
     }
+}
+
+fn normalize_refusal(refusal: ResourceRefusal) -> ResourceRefusal {
+    if refusal.status == 500
+        && let Some(desc) = refusal.error_description.as_deref()
+        && (desc.contains("missing a 'kid'") || desc.contains("Key not found in JWKS"))
+    {
+        return ResourceRefusal::invalid_token(refusal.scheme, desc);
+    }
+    refusal
 }
 
 #[cfg(test)]

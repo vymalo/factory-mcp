@@ -6,7 +6,7 @@ use tokio::process::Command;
 
 use crate::ports::{
     ComposeInspector, ComposeServiceInfo, ComposeStatusInput, ComposeStatusOutput, ToolPortError,
-    validate_safe_ident,
+    validate_compose_file, validate_path_segment,
 };
 
 #[derive(Clone)]
@@ -117,17 +117,13 @@ impl ComposeInspector for DockerComposeInspector {
         input: ComposeStatusInput,
     ) -> Result<ComposeStatusOutput, ToolPortError> {
         if let Some(ref project) = input.project_name {
-            validate_safe_ident(project, "project_name")?;
+            validate_path_segment(project, "project_name")?;
         }
         if let Some(ref svc) = input.service {
-            validate_safe_ident(svc, "service")?;
+            validate_path_segment(svc, "service")?;
         }
-        if let Some(ref compose_file) = input.compose_file
-            && (compose_file.trim().is_empty() || compose_file.contains(".."))
-        {
-            return Err(ToolPortError::InvalidInput(
-                "compose_file must not be empty or contain '..'".to_string(),
-            ));
+        if let Some(ref compose_file) = input.compose_file {
+            validate_compose_file(compose_file)?;
         }
 
         let mut cmd = Command::new(&self.docker_bin);

@@ -5,17 +5,18 @@ use std::time::Duration;
 use factory_mcp::adapters::appstore::ReqwestAppStoreConnectClient;
 use factory_mcp::adapters::blueprint::GitBlueprintInstantiator;
 use factory_mcp::adapters::build_http_client;
-use factory_mcp::adapters::compose::parse_compose_ps_output;
+use factory_mcp::adapters::compose::{DockerComposeInspector, parse_compose_ps_output};
 use factory_mcp::adapters::github::ReqwestGitHubActionsClient;
 use factory_mcp::adapters::health::HttpContainerHealthClient;
 use factory_mcp::adapters::play::GooglePlayStoreClient;
 use factory_mcp::adapters::rollout::CompositeContainerRolloutTrigger;
 use factory_mcp::install_rustls_ring_provider;
 use factory_mcp::ports::{
-    AppStoreConnectClient, BlueprintInstantiateInput, BlueprintInstantiator, ContainerHealthClient,
-    ContainerRolloutTrigger, DeployRolloutInput, GitHubActionsClient, GitHubActionsStatusInput,
-    PlayStoreClient, PlayTrackStatusInput, ReadyzCheckInput, ReleasePlayInternalInput,
-    ReleaseTestFlightInput, TestFlightBuildStatusInput, ToolPortError,
+    AppStoreConnectClient, BlueprintInstantiateInput, BlueprintInstantiator, ComposeInspector,
+    ComposeStatusInput, ContainerHealthClient, ContainerRolloutTrigger, DeployRolloutInput,
+    GitHubActionsClient, GitHubActionsStatusInput, PlayStoreClient, PlayTrackStatusInput,
+    ReadyzCheckInput, ReleasePlayInternalInput, ReleaseTestFlightInput, TestFlightBuildStatusInput,
+    ToolPortError,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -384,7 +385,7 @@ async fn test_git_blueprint_instantiator_clones_and_renders_templates() {
             template_ref: None,
             create_repo: Some(false),
             visibility: None,
-            target_dir: Some(dest_dir.to_string_lossy().into_owned()),
+            target_dir: Some("instantiated-app".to_string()),
         })
         .await
         .expect("instantiate blueprint");
@@ -417,4 +418,317 @@ fn test_parse_compose_ps_ndjson_and_array() {
     let parsed_arr = parse_compose_ps_output(arr).expect("array");
     assert_eq!(parsed_arr.len(), 1);
     assert_eq!(parsed_arr[0].name, "caddy");
+}
+
+#[tokio::test]
+async fn test_play_track_path_traversal_and_asc_build_id_rejected() {
+    let server = MockServer::start().await;
+    let play = GooglePlayStoreClient::new(
+        test_client(),
+        server.uri(),
+        Some("play-token".to_string()),
+        None,
+    );
+
+    for bad_track in ["../../../../v1/apps", "internal/foo", "..", ".", "-bad"] {
+        let err = play
+            .get_track_status(PlayTrackStatusInput {
+                package_name: "com.acme.app".to_string(),
+                track: Some(bad_track.to_string()),
+            })
+            .await
+            .expect_err("traversal track must be rejected");
+        assert!(matches!(err, ToolPortError::InvalidInput(_)));
+
+        let err2 = play
+            .release_internal(
+                ReleasePlayInternalInput {
+                    package_name: "com.acme.app".to_string(),
+                    track: bad_track.to_string(),
+                    version_code: 10,
+                    release_status: "completed".to_string(),
+                    rollout_fraction: None,
+                    release_name: None,
+                    aab_artifact_ref: None,
+                },
+                "oidc:alice",
+            )
+            .await
+            .expect_err("traversal track on release must be rejected");
+        assert!(matches!(err2, ToolPortError::InvalidInput(_)));
+    }
+
+    let asc = ReqwestAppStoreConnectClient::new(
+        test_client(),
+        server.uri(),
+        Some("asc-token".to_string()),
+        None,
+        None,
+        None,
+    );
+    let err_asc = asc
+        .release_testflight(
+            ReleaseTestFlightInput {
+                bundle_id: "com.acme.ios".to_string(),
+                build_id: "../apps".to_string(),
+                beta_group: None,
+                skip_waiting: None,
+            },
+            "oidc:alice",
+        )
+        .await
+        .expect_err("traversal build_id must be rejected");
+    assert!(matches!(err_asc, ToolPortError::InvalidInput(_)));
+
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "no upstream HTTP calls should occur on invalid path segments"
+    );
+}
+
+#[tokio::test]
+async fn test_compose_and_rollout_reject_path_traversal_and_flags() {
+    let inspector = DockerComposeInspector::new("docker".to_string(), None);
+    let err = inspector
+        .inspect_services(ComposeStatusInput {
+            project_name: Some("../bad".to_string()),
+            compose_file: None,
+            service: None,
+        })
+        .await
+        .expect_err("bad project_name");
+    assert!(matches!(err, ToolPortError::InvalidInput(_)));
+
+    for bad_file in ["-f", "/etc/passwd", "../compose.yaml", ""] {
+        let err = inspector
+            .inspect_services(ComposeStatusInput {
+                project_name: None,
+                compose_file: Some(bad_file.to_string()),
+                service: None,
+            })
+            .await
+            .expect_err("bad compose_file");
+        assert!(matches!(err, ToolPortError::InvalidInput(_)));
+    }
+
+    let http = test_client();
+    let health = Arc::new(HttpContainerHealthClient::new(http.clone()));
+    let trigger =
+        CompositeContainerRolloutTrigger::new(http, health, "docker".to_string(), None, None, None);
+    for bad_file in ["-p", "/etc/shadow", "../compose.yaml"] {
+        let err = trigger
+            .trigger_rollout(
+                DeployRolloutInput {
+                    service: "app-server".to_string(),
+                    image_tag: "v1.0.0".to_string(),
+                    compose_project: Some("demo".to_string()),
+                    compose_file: Some(bad_file.to_string()),
+                    environment: "staging".to_string(),
+                    verify_readyz_url: None,
+                },
+                "oidc:alice",
+            )
+            .await
+            .expect_err("bad compose_file in rollout");
+        assert!(matches!(err, ToolPortError::InvalidInput(_)));
+    }
+}
+
+#[tokio::test]
+async fn test_blueprint_rejects_target_dir_escape_and_degenerate_repo_slugs() {
+    let src_dir = TempDir::new().unwrap();
+    let work_dir = TempDir::new().unwrap();
+    let outside_dir = TempDir::new().unwrap();
+
+    // Symlink inside work_dir pointing outside work_dir
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside_dir.path(), work_dir.path().join("escape-link")).unwrap();
+
+    let instantiator = GitBlueprintInstantiator::new(
+        test_client(),
+        src_dir.path().to_string_lossy().into_owned(),
+        work_dir.path().to_string_lossy().into_owned(),
+        "https://api.github.com".to_string(),
+        None,
+    );
+
+    // Degenerate repo slugs
+    for bad_repo in ["./.", "../repo", "owner/..", "-owner/repo", "owner/.repo"] {
+        let err = instantiator
+            .instantiate(BlueprintInstantiateInput {
+                target_repo: bad_repo.to_string(),
+                app_name: "demo-app".to_string(),
+                android_package_name: "com.marcjazz.demoapp".to_string(),
+                ios_bundle_id: "com.marcjazz.demoapp".to_string(),
+                template_ref: None,
+                create_repo: Some(false),
+                visibility: None,
+                target_dir: None,
+            })
+            .await
+            .expect_err("degenerate target_repo must be rejected");
+        assert!(matches!(err, ToolPortError::InvalidInput(_)));
+    }
+
+    // Absolute path, '..' traversal, '.', and symlink escape target_dir
+    let abs_outside = outside_dir
+        .path()
+        .join("escape")
+        .to_string_lossy()
+        .into_owned();
+    let abs_inside = work_dir
+        .path()
+        .join("inside")
+        .to_string_lossy()
+        .into_owned();
+    for bad_dir in [
+        abs_outside.as_str(),
+        abs_inside.as_str(),
+        "../outside",
+        "sub/../../outside",
+        ".",
+        "escape-link/child",
+    ] {
+        let err = instantiator
+            .instantiate(BlueprintInstantiateInput {
+                target_repo: "marcjazz/demo-app".to_string(),
+                app_name: "demo-app".to_string(),
+                android_package_name: "com.marcjazz.demoapp".to_string(),
+                ios_bundle_id: "com.marcjazz.demoapp".to_string(),
+                template_ref: None,
+                create_repo: Some(false),
+                visibility: None,
+                target_dir: Some(bad_dir.to_string()),
+            })
+            .await
+            .expect_err("target_dir outside work_dir must be rejected");
+        assert!(
+            matches!(err, ToolPortError::InvalidInput(_)),
+            "expected InvalidInput for target_dir={bad_dir}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_blueprint_github_token_absent_from_git_config_and_redacted_in_errors() {
+    let src_dir = TempDir::new().unwrap();
+    let work_dir = TempDir::new().unwrap();
+    let secret_token = "ghp_super_secret_token_1234567890";
+
+    std::fs::write(src_dir.path().join("README.md"), "# {{APP_NAME}}\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(src_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(src_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(src_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(src_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(src_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let gh_api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login": "marcjazz"})))
+        .mount(&gh_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/user/repos"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(json!({"html_url": "https://github.com/marcjazz/demo-app"})),
+        )
+        .mount(&gh_api)
+        .await;
+
+    let git_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/marcjazz/demo-app.git/info/refs"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_string(format!("auth failed for token {secret_token}")),
+        )
+        .mount(&git_server)
+        .await;
+
+    let instantiator = GitBlueprintInstantiator::new(
+        test_client(),
+        src_dir.path().to_string_lossy().into_owned(),
+        work_dir.path().to_string_lossy().into_owned(),
+        gh_api.uri(),
+        Some(secret_token.to_string()),
+    )
+    .with_git_base_url(git_server.uri());
+
+    let err = instantiator
+        .instantiate(BlueprintInstantiateInput {
+            target_repo: "marcjazz/demo-app".to_string(),
+            app_name: "demo-app".to_string(),
+            android_package_name: "com.marcjazz.demoapp".to_string(),
+            ios_bundle_id: "com.marcjazz.demoapp".to_string(),
+            template_ref: None,
+            create_repo: Some(true),
+            visibility: Some("private".to_string()),
+            target_dir: Some("token-check".to_string()),
+        })
+        .await
+        .expect_err("push to 401 mock git server should fail");
+
+    let err_msg = err.to_string();
+    assert!(
+        !err_msg.contains(secret_token),
+        "error message leaked GITHUB_TOKEN: {err_msg}"
+    );
+
+    // .git/config on disk must contain clean origin URL and never the token
+    let git_config =
+        std::fs::read_to_string(work_dir.path().join("token-check/.git/config")).unwrap();
+    assert!(
+        git_config.contains(&format!("{}/marcjazz/demo-app.git", git_server.uri())),
+        "expected clean remote URL in .git/config, got:\n{git_config}"
+    );
+    assert!(!git_config.contains(secret_token));
+    assert!(!git_config.contains("x-access-token"));
+    assert!(!git_config.contains("extraheader"));
+
+    // Verify transient Basic Authorization header was actually sent to the git HTTP endpoint
+    let git_reqs = git_server.received_requests().await.unwrap();
+    assert!(!git_reqs.is_empty());
+    assert!(
+        git_reqs
+            .iter()
+            .any(|r| r.headers.contains_key("authorization")),
+        "expected transient Authorization header on git push request"
+    );
 }

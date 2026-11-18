@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ports::{
     AppStoreConnectClient, ReleaseTestFlightInput, ReleaseTestFlightOutput, TestFlightBuildInfo,
-    TestFlightBuildStatusInput, TestFlightBuildStatusOutput, ToolPortError, validate_reverse_dns,
-    validate_safe_ident,
+    TestFlightBuildStatusInput, TestFlightBuildStatusOutput, ToolPortError, validate_path_segment,
+    validate_reverse_dns, validate_safe_ident,
 };
 
 #[derive(Clone)]
@@ -139,7 +139,8 @@ impl ReqwestAppStoreConnectClient {
             name: Option<String>,
         }
 
-        let url = format!("{}/v1/apps/{}/betaGroups", self.api_base_url, app_id);
+        validate_path_segment(app_id, "app_id")?;
+        let url = build_asc_url(&self.api_base_url, &["v1", "apps", app_id, "betaGroups"])?;
         let resp = self
             .client
             .get(url)
@@ -280,7 +281,7 @@ impl AppStoreConnectClient for ReqwestAppStoreConnectClient {
         approver: &str,
     ) -> Result<ReleaseTestFlightOutput, ToolPortError> {
         validate_reverse_dns(&input.bundle_id, "bundle_id")?;
-        validate_safe_ident(&input.build_id, "build_id")?;
+        validate_path_segment(&input.build_id, "build_id")?;
         if let Some(ref group) = input.beta_group {
             let trimmed = group.trim();
             if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
@@ -297,10 +298,11 @@ impl AppStoreConnectClient for ReqwestAppStoreConnectClient {
             let group_id = self
                 .resolve_beta_group_id(&token, &app_id, group_name_or_id)
                 .await?;
-            let url = format!(
-                "{}/v1/betaGroups/{}/relationships/builds",
-                self.api_base_url, group_id
-            );
+            validate_path_segment(&group_id, "beta_group_id")?;
+            let url = build_asc_url(
+                &self.api_base_url,
+                &["v1", "betaGroups", &group_id, "relationships", "builds"],
+            )?;
             let resp = self
                 .client
                 .post(url)
@@ -376,4 +378,19 @@ impl AppStoreConnectClient for ReqwestAppStoreConnectClient {
             })
         }
     }
+}
+
+fn build_asc_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Url, ToolPortError> {
+    let mut url = reqwest::Url::parse(base_url)
+        .map_err(|e| ToolPortError::InvalidInput(format!("invalid ASC URL: {e}")))?;
+    {
+        let mut path_segs = url
+            .path_segments_mut()
+            .map_err(|_| ToolPortError::InvalidInput("ASC URL cannot be a base".to_string()))?;
+        path_segs.pop_if_empty();
+        for seg in segments {
+            path_segs.push(seg);
+        }
+    }
+    Ok(url)
 }

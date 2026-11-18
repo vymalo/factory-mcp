@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ports::{
     PlayReleaseInfo, PlayStoreClient, PlayTrackStatusInput, PlayTrackStatusOutput,
-    ReleasePlayInternalInput, ReleasePlayInternalOutput, ToolPortError, validate_reverse_dns,
-    validate_rollout_fraction, validate_safe_ident,
+    ReleasePlayInternalInput, ReleasePlayInternalOutput, ToolPortError, validate_path_segment,
+    validate_reverse_dns, validate_rollout_fraction,
 };
 
 #[derive(Clone)]
@@ -124,10 +124,16 @@ impl GooglePlayStoreClient {
             id: String,
         }
 
-        let url = format!(
-            "{}/androidpublisher/v3/applications/{}/edits",
-            self.api_base_url, package_name
-        );
+        let url = build_play_url(
+            &self.api_base_url,
+            &[
+                "androidpublisher",
+                "v3",
+                "applications",
+                package_name,
+                "edits",
+            ],
+        )?;
         let resp = self
             .client
             .post(url)
@@ -154,12 +160,35 @@ impl GooglePlayStoreClient {
     }
 
     async fn delete_edit(&self, token: &str, package_name: &str, edit_id: &str) {
-        let url = format!(
-            "{}/androidpublisher/v3/applications/{}/edits/{}",
-            self.api_base_url, package_name, edit_id
-        );
-        let _ = self.client.delete(url).bearer_auth(token).send().await;
+        if let Ok(url) = build_play_url(
+            &self.api_base_url,
+            &[
+                "androidpublisher",
+                "v3",
+                "applications",
+                package_name,
+                "edits",
+                edit_id,
+            ],
+        ) {
+            let _ = self.client.delete(url).bearer_auth(token).send().await;
+        }
     }
+}
+
+fn build_play_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Url, ToolPortError> {
+    let mut url = reqwest::Url::parse(base_url)
+        .map_err(|e| ToolPortError::InvalidInput(format!("invalid Play API URL: {e}")))?;
+    {
+        let mut path_segs = url.path_segments_mut().map_err(|_| {
+            ToolPortError::InvalidInput("Play API URL cannot be a base".to_string())
+        })?;
+        path_segs.pop_if_empty();
+        for seg in segments {
+            path_segs.push(seg);
+        }
+    }
+    Ok(url)
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,15 +221,24 @@ impl PlayStoreClient for GooglePlayStoreClient {
             .filter(|s| !s.is_empty())
             .unwrap_or("internal")
             .to_string();
-        validate_safe_ident(&track, "track")?;
+        validate_path_segment(&track, "track")?;
 
         let token = self.resolve_bearer_token().await?;
         let edit_id = self.create_edit(&token, &input.package_name).await?;
 
-        let url = format!(
-            "{}/androidpublisher/v3/applications/{}/edits/{}/tracks/{}",
-            self.api_base_url, input.package_name, edit_id, track
-        );
+        let url = build_play_url(
+            &self.api_base_url,
+            &[
+                "androidpublisher",
+                "v3",
+                "applications",
+                &input.package_name,
+                "edits",
+                &edit_id,
+                "tracks",
+                &track,
+            ],
+        )?;
         let resp = self.client.get(url).bearer_auth(&token).send().await;
         self.delete_edit(&token, &input.package_name, &edit_id)
             .await;
@@ -245,7 +283,7 @@ impl PlayStoreClient for GooglePlayStoreClient {
         approver: &str,
     ) -> Result<ReleasePlayInternalOutput, ToolPortError> {
         validate_reverse_dns(&input.package_name, "package_name")?;
-        validate_safe_ident(&input.track, "track")?;
+        validate_path_segment(&input.track, "track")?;
         if input.version_code <= 0 {
             return Err(ToolPortError::InvalidInput(
                 "version_code must be a positive integer".to_string(),
@@ -270,10 +308,19 @@ impl PlayStoreClient for GooglePlayStoreClient {
             release_obj["userFraction"] = serde_json::json!(frac);
         }
 
-        let track_url = format!(
-            "{}/androidpublisher/v3/applications/{}/edits/{}/tracks/{}",
-            self.api_base_url, input.package_name, edit_id, input.track
-        );
+        let track_url = build_play_url(
+            &self.api_base_url,
+            &[
+                "androidpublisher",
+                "v3",
+                "applications",
+                &input.package_name,
+                "edits",
+                &edit_id,
+                "tracks",
+                &input.track,
+            ],
+        )?;
         let update_resp = self
             .client
             .put(track_url)
@@ -299,10 +346,18 @@ impl PlayStoreClient for GooglePlayStoreClient {
             )));
         }
 
-        let commit_url = format!(
-            "{}/androidpublisher/v3/applications/{}/edits/{}:commit",
-            self.api_base_url, input.package_name, edit_id
-        );
+        let commit_seg = format!("{edit_id}:commit");
+        let commit_url = build_play_url(
+            &self.api_base_url,
+            &[
+                "androidpublisher",
+                "v3",
+                "applications",
+                &input.package_name,
+                "edits",
+                &commit_seg,
+            ],
+        )?;
         let commit_resp = self
             .client
             .post(commit_url)

@@ -1,6 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -17,6 +19,7 @@ pub struct GitBlueprintInstantiator {
     work_dir: String,
     github_api_url: String,
     github_token: Option<String>,
+    github_git_base_url: String,
 }
 
 impl GitBlueprintInstantiator {
@@ -33,7 +36,13 @@ impl GitBlueprintInstantiator {
             work_dir,
             github_api_url: github_api_url.trim_end_matches('/').to_string(),
             github_token,
+            github_git_base_url: "https://github.com".to_string(),
         }
+    }
+
+    pub fn with_git_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.github_git_base_url = base_url.into().trim_end_matches('/').to_string();
+        self
     }
 
     async fn maybe_create_github_repo(
@@ -123,10 +132,27 @@ impl GitBlueprintInstantiator {
     }
 }
 
-async fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String, ToolPortError> {
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    let Some(tok) = secret.filter(|s| !s.is_empty()) else {
+        return text.to_string();
+    };
+    let basic = STANDARD.encode(format!("x-access-token:{tok}"));
+    text.replace(tok, "[REDACTED]")
+        .replace(&basic, "[REDACTED]")
+}
+
+async fn run_git(
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+    secret_to_redact: Option<&str>,
+) -> Result<String, ToolPortError> {
     let mut cmd = Command::new("git");
     cmd.args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -135,15 +161,24 @@ async fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String, ToolPortEr
         .await
         .map_err(|e| ToolPortError::Execution(format!("failed to execute git: {e}")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = redact_secret(&String::from_utf8_lossy(&output.stderr), secret_to_redact);
+        let stdout = redact_secret(&String::from_utf8_lossy(&output.stdout), secret_to_redact);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else if stdout.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            format!("{} ({})", stderr.trim(), stdout.trim())
+        };
         return Err(ToolPortError::Execution(format!(
             "git {:?} failed ({}): {}",
             args.first().copied().unwrap_or(""),
             output.status,
-            stderr.trim()
+            detail
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let stdout = redact_secret(&String::from_utf8_lossy(&output.stdout), secret_to_redact);
+    Ok(stdout.trim().to_string())
 }
 
 fn render_template_tree(
@@ -205,22 +240,104 @@ impl BlueprintInstantiator for GitBlueprintInstantiator {
             validate_safe_ident(tpl_ref, "template_ref")?;
         }
 
+        tokio::fs::create_dir_all(&self.work_dir)
+            .await
+            .map_err(|e| {
+                ToolPortError::Execution(format!("failed to create blueprint work_dir: {e}"))
+            })?;
+        let canonical_work_dir = tokio::fs::canonicalize(&self.work_dir).await.map_err(|e| {
+            ToolPortError::Execution(format!("failed to canonicalize blueprint work_dir: {e}"))
+        })?;
+
         let work_dir_path = if let Some(ref custom_dir) = input.target_dir {
-            if custom_dir.contains("..") {
+            let trimmed = custom_dir.trim();
+            let rel = Path::new(trimmed);
+            if trimmed.is_empty()
+                || rel.is_absolute()
+                || trimmed.starts_with('/')
+                || trimmed.starts_with('\\')
+                || trimmed.contains('\0')
+            {
                 return Err(ToolPortError::InvalidInput(
-                    "target_dir must not contain '..'".to_string(),
+                    "target_dir must be a non-empty relative path within BLUEPRINT_WORK_DIR"
+                        .to_string(),
                 ));
             }
-            PathBuf::from(custom_dir)
-        } else {
-            PathBuf::from(&self.work_dir).join(format!("{}-{}", input.app_name, Uuid::new_v4()))
-        };
-
-        if let Some(parent) = work_dir_path.parent() {
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(_) | Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(ToolPortError::InvalidInput(
+                            "target_dir must not contain '..', root, or prefix components"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            let candidate = canonical_work_dir.join(rel);
+            if candidate == canonical_work_dir {
+                return Err(ToolPortError::InvalidInput(
+                    "target_dir must name a subdirectory under BLUEPRINT_WORK_DIR".to_string(),
+                ));
+            }
+            let mut probe = canonical_work_dir.clone();
+            for comp in rel.components() {
+                if let Component::Normal(seg) = comp {
+                    probe.push(seg);
+                    if tokio::fs::symlink_metadata(&probe).await.is_ok() {
+                        let canon_probe = tokio::fs::canonicalize(&probe).await.map_err(|e| {
+                            ToolPortError::InvalidInput(format!("invalid target_dir path: {e}"))
+                        })?;
+                        if !canon_probe.starts_with(&canonical_work_dir) {
+                            return Err(ToolPortError::InvalidInput(
+                                "target_dir escapes BLUEPRINT_WORK_DIR via symlink".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            let parent = candidate.parent().ok_or_else(|| {
+                ToolPortError::InvalidInput(
+                    "target_dir must have a parent directory within BLUEPRINT_WORK_DIR".to_string(),
+                )
+            })?;
             tokio::fs::create_dir_all(parent).await.map_err(|e| {
                 ToolPortError::Execution(format!("failed to create workspace parent dir: {e}"))
             })?;
-        }
+            let canonical_parent = tokio::fs::canonicalize(parent).await.map_err(|e| {
+                ToolPortError::Execution(format!(
+                    "failed to canonicalize workspace parent dir: {e}"
+                ))
+            })?;
+            if !canonical_parent.starts_with(&canonical_work_dir) {
+                return Err(ToolPortError::InvalidInput(
+                    "target_dir parent escapes BLUEPRINT_WORK_DIR".to_string(),
+                ));
+            }
+            let file_name = candidate.file_name().ok_or_else(|| {
+                ToolPortError::InvalidInput("target_dir must name a target directory".to_string())
+            })?;
+            canonical_parent.join(file_name)
+        } else {
+            canonical_work_dir.join(format!("{}-{}", input.app_name, Uuid::new_v4()))
+        };
+
+        let secret_opt = self.github_token.as_deref();
+        let clone_auth = self
+            .github_token
+            .as_deref()
+            .filter(|_| {
+                self.blueprint_source_url
+                    .starts_with(&self.github_git_base_url)
+            })
+            .map(|tok| {
+                let key = format!("http.{}/.extraheader", self.github_git_base_url);
+                let val = format!(
+                    "Authorization: basic {}",
+                    STANDARD.encode(format!("x-access-token:{tok}"))
+                );
+                (key, val)
+            });
 
         let mut clone_args = vec!["clone", "--depth", "1"];
         if let Some(ref tpl_ref) = input.template_ref {
@@ -231,7 +348,21 @@ impl BlueprintInstantiator for GitBlueprintInstantiator {
         clone_args.push(&self.blueprint_source_url);
         clone_args.push(&work_str);
 
-        run_git(&clone_args, None).await?;
+        if let Some((ref key, ref val)) = clone_auth {
+            run_git(
+                &clone_args,
+                None,
+                &[
+                    ("GIT_CONFIG_COUNT", "1"),
+                    ("GIT_CONFIG_KEY_0", key.as_str()),
+                    ("GIT_CONFIG_VALUE_0", val.as_str()),
+                ],
+                secret_opt,
+            )
+            .await?;
+        } else {
+            run_git(&clone_args, None, &[], secret_opt).await?;
+        }
 
         let dot_git = work_dir_path.join(".git");
         if dot_git.exists() {
@@ -248,24 +379,46 @@ impl BlueprintInstantiator for GitBlueprintInstantiator {
             &input.target_repo,
         )?;
 
-        run_git(&["init", "-b", "main"], Some(&work_dir_path)).await?;
+        run_git(
+            &["init", "-b", "main"],
+            Some(&work_dir_path),
+            &[],
+            secret_opt,
+        )
+        .await?;
         run_git(
             &["config", "user.name", "App Factory MCP"],
             Some(&work_dir_path),
+            &[],
+            secret_opt,
         )
         .await?;
         run_git(
             &["config", "user.email", "factory-mcp@app-factory.local"],
             Some(&work_dir_path),
+            &[],
+            secret_opt,
         )
         .await?;
-        run_git(&["add", "-A"], Some(&work_dir_path)).await?;
+        run_git(&["add", "-A"], Some(&work_dir_path), &[], secret_opt).await?;
         let commit_msg = format!(
             "chore(blueprint): instantiate {} ({})",
             input.app_name, input.target_repo
         );
-        run_git(&["commit", "-m", &commit_msg], Some(&work_dir_path)).await?;
-        let commit_sha = run_git(&["rev-parse", "HEAD"], Some(&work_dir_path)).await?;
+        run_git(
+            &["commit", "-m", &commit_msg],
+            Some(&work_dir_path),
+            &[],
+            secret_opt,
+        )
+        .await?;
+        let commit_sha = run_git(
+            &["rev-parse", "HEAD"],
+            Some(&work_dir_path),
+            &[],
+            secret_opt,
+        )
+        .await?;
 
         let mut repo_url = format!("https://github.com/{owner}/{repo}");
         let mut pushed = false;
@@ -280,14 +433,30 @@ impl BlueprintInstantiator for GitBlueprintInstantiator {
                 repo_url = self
                     .maybe_create_github_repo(owner, repo, private, token)
                     .await?;
-                let remote_with_auth =
-                    format!("https://x-access-token:{token}@github.com/{owner}/{repo}.git");
+                let clean_remote = format!("{}/{owner}/{repo}.git", self.github_git_base_url);
                 run_git(
-                    &["remote", "add", "origin", &remote_with_auth],
+                    &["remote", "add", "origin", &clean_remote],
                     Some(&work_dir_path),
+                    &[],
+                    secret_opt,
                 )
                 .await?;
-                run_git(&["push", "-u", "origin", "main"], Some(&work_dir_path)).await?;
+                let header_key = format!("http.{}/.extraheader", self.github_git_base_url);
+                let header_val = format!(
+                    "Authorization: basic {}",
+                    STANDARD.encode(format!("x-access-token:{token}"))
+                );
+                run_git(
+                    &["push", "-u", "origin", "main"],
+                    Some(&work_dir_path),
+                    &[
+                        ("GIT_CONFIG_COUNT", "1"),
+                        ("GIT_CONFIG_KEY_0", header_key.as_str()),
+                        ("GIT_CONFIG_VALUE_0", header_val.as_str()),
+                    ],
+                    secret_opt,
+                )
+                .await?;
                 pushed = true;
             } else {
                 return Err(ToolPortError::Execution(
