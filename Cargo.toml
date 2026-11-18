@@ -1,0 +1,34 @@
+[package]
+name = "factory-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Unified authkestra-mcp server with HumanApproved deploy and release gating for App Factory"
+license = "MIT"
+
+[dependencies]
+authkestra = { version = "0.15.3", default-features = false, features = ["axum", "resource", "mcp", "memory", "rustls-no-provider"] }
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "charset", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+sha2 = "0.10"
+hex = "0.4"
+url = "2.5"
+jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+rsa = "0.9"
+rand = "0.8"
+wiremock = "0.6"
+http-body-util = "0.1"
+tempfile = "3"
+base64 = "0.22"
