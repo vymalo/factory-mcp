@@ -501,8 +501,8 @@ mod tests {
         assert!(validate_reverse_dns("com..app", "pkg").is_err());
 
         assert_eq!(
-            validate_repo_full_name("marcjazz/factory-mcp").unwrap(),
-            ("marcjazz", "factory-mcp")
+            validate_repo_full_name("vymalo/factory-mcp").unwrap(),
+            ("vymalo", "factory-mcp")
         );
         assert!(validate_repo_full_name("onlyone").is_err());
         assert!(validate_repo_full_name("a/b/c").is_err());

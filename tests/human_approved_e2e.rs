@@ -349,8 +349,7 @@ fn setup_test_app() -> (axum::Router, TestKeypair, MockPorts) {
         adapters: AdaptersConfig {
             github_api_url: "https://api.github.com".to_string(),
             github_token: None,
-            blueprint_source_url: "https://github.com/marcjazz/app-factory-blueprint.git"
-                .to_string(),
+            blueprint_source_url: "https://github.com/vymalo/app-factory-blueprint.git".to_string(),
             blueprint_work_dir: "/tmp/factory-mcp-test".to_string(),
             docker_bin: "docker".to_string(),
             compose_work_dir: None,
@@ -1218,8 +1217,7 @@ async fn test_15_remote_jwks_readiness_and_shutdown_503() {
         adapters: AdaptersConfig {
             github_api_url: "https://api.github.com".to_string(),
             github_token: None,
-            blueprint_source_url: "https://github.com/marcjazz/app-factory-blueprint.git"
-                .to_string(),
+            blueprint_source_url: "https://github.com/vymalo/app-factory-blueprint.git".to_string(),
             blueprint_work_dir: "/tmp/factory-mcp-test".to_string(),
             docker_bin: "docker".to_string(),
             compose_work_dir: None,
@@ -1746,7 +1744,7 @@ async fn test_20_jwks_unavailable_returns_503() {
             adapters: AdaptersConfig {
                 github_api_url: "https://api.github.com".to_string(),
                 github_token: None,
-                blueprint_source_url: "https://github.com/marcjazz/app-factory-blueprint.git"
+                blueprint_source_url: "https://github.com/vymalo/app-factory-blueprint.git"
                     .to_string(),
                 blueprint_work_dir: "/tmp/factory-mcp-test".to_string(),
                 docker_bin: "docker".to_string(),

@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn same_url_origin_checks_scheme_host_and_port_strictly() {
         assert!(same_url_origin(
-            "https://github.com/marcjazz/app-factory-blueprint.git",
+            "https://github.com/vymalo/app-factory-blueprint.git",
             "https://github.com"
         ));
         assert!(same_url_origin(

@@ -133,7 +133,7 @@ impl AppConfig {
                 .unwrap_or_else(|| "https://api.github.com".to_string()),
             github_token: non_empty_env("GITHUB_TOKEN"),
             blueprint_source_url: non_empty_env("BLUEPRINT_SOURCE_URL").unwrap_or_else(|| {
-                "https://github.com/marcjazz/app-factory-blueprint.git".to_string()
+                "https://github.com/vymalo/app-factory-blueprint.git".to_string()
             }),
             blueprint_work_dir: non_empty_env("BLUEPRINT_WORK_DIR")
                 .unwrap_or_else(|| "/tmp/factory-mcp-workspaces".to_string()),

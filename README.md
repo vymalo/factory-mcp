@@ -75,7 +75,7 @@ Unified Model Context Protocol (MCP) server for **App Factory**, built with [`au
 | `MCP_STEP_UP_ACR_VALUES` | `urn:authkestra:acr:mfa,urn:mfa,mfa` | Comma-separated `acr` values satisfying `step_up_satisfied`. |
 | `GITHUB_API_URL` | `https://api.github.com` | GitHub REST API base URL. |
 | `GITHUB_TOKEN` | *(optional)* | GitHub token for repo creation/push and private workflow status. |
-| `BLUEPRINT_SOURCE_URL` | `https://github.com/marcjazz/app-factory-blueprint.git` | Git URL of the App Factory blueprint repository. |
+| `BLUEPRINT_SOURCE_URL` | `https://github.com/vymalo/app-factory-blueprint.git` | Git URL of the App Factory blueprint repository. |
 | `BLUEPRINT_WORK_DIR` | `/tmp/factory-mcp-workspaces` | Scratch directory for blueprint instantiation. |
 | `DOCKER_BIN` | `docker` | Docker CLI binary path for Compose inspection/rollouts. |
 | `COMPOSE_WORK_DIR` | *(optional)* | Working directory for `docker compose` commands. |

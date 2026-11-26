@@ -23,7 +23,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 65532 --system nonroot \
     && useradd --uid 65532 --gid 65532 --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin nonroot
-LABEL org.opencontainers.image.source="https://github.com/marcjazz/factory-mcp" \
+LABEL org.opencontainers.image.source="https://github.com/vymalo/factory-mcp" \
       org.opencontainers.image.description="Unified authkestra-mcp server with HumanApproved deploy and release gating for App Factory" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=build /src/target/release/factory-mcp /factory-mcp

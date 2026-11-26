@@ -65,7 +65,7 @@ async fn test_http_container_health_client_readyz() {
 async fn test_github_actions_client_lists_runs() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/repos/marcjazz/app-factory-blueprint/actions/runs"))
+        .and(path("/repos/vymalo/app-factory-blueprint/actions/runs"))
         .and(query_param("per_page", "5"))
         .and(query_param("branch", "main"))
         .and(bearer_token("gh-secret"))
@@ -76,7 +76,7 @@ async fn test_github_actions_client_lists_runs() {
                 "status": "completed",
                 "conclusion": "success",
                 "head_sha": "abc123",
-                "html_url": "https://github.com/marcjazz/app-factory-blueprint/actions/runs/991",
+                "html_url": "https://github.com/vymalo/app-factory-blueprint/actions/runs/991",
                 "created_at": "2026-11-18T12:00:00Z"
             }]
         })))
@@ -87,7 +87,7 @@ async fn test_github_actions_client_lists_runs() {
         ReqwestGitHubActionsClient::new(test_client(), server.uri(), Some("gh-secret".to_string()));
     let out = client
         .list_workflow_runs(GitHubActionsStatusInput {
-            owner: "marcjazz".to_string(),
+            owner: "vymalo".to_string(),
             repo: "app-factory-blueprint".to_string(),
             branch: Some("main".to_string()),
             workflow: None,
@@ -791,14 +791,14 @@ async fn test_blueprint_does_not_send_github_token_to_different_origin_on_clone(
 
     let untrusted_git = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/marcjazz/app-factory-blueprint.git/info/refs"))
+        .and(path("/vymalo/app-factory-blueprint.git/info/refs"))
         .respond_with(ResponseTemplate::new(401))
         .mount(&untrusted_git)
         .await;
 
     // Configure github_git_base_url with a different port (same IP prefix or different origin)
     let base_url = format!("http://127.0.0.1:{}", untrusted_git.address().port() + 1);
-    let source_url = format!("{}/marcjazz/app-factory-blueprint.git", untrusted_git.uri());
+    let source_url = format!("{}/vymalo/app-factory-blueprint.git", untrusted_git.uri());
 
     let instantiator = GitBlueprintInstantiator::new(
         test_client(),
